@@ -68,7 +68,8 @@ export async function apiRequest(endpoint, options = {}) {
 // REST Endpoints
 export const api = {
   // Auctions
-  getActiveAuctions: () => apiRequest('/api/active-auctions/'),
+  getActiveAuctions: (params, signal) =>
+    apiRequest(`/api/active-auctions/?${new URLSearchParams(params)}`, { signal }),
   getAuctionDetails: (id) => apiRequest(`/api/auction/${id}/`),
   createAuction: (formData) =>
     apiRequest('/api/create-auction/', {

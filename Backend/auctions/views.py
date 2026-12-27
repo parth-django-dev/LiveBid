@@ -11,7 +11,9 @@ from django.middleware.csrf import get_token
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from django.views.decorators.csrf import csrf_exempt
-from django.db.models import OuterRef, Subquery
+from django.db.models import Count, Min, OuterRef, Q, Subquery
+from django.db.models.functions import Coalesce
+from .catalog_cache import CATALOG_KEYS, PAGE_KEYS
 from .models import AuctionItem, Bid
 from .queries import auction_summaries
 from django.core.cache import cache
@@ -54,16 +56,69 @@ def get_minimum_step(current_price):
         # 1 Crore / 10M+: minimum step is 100,000 (1 Lakh)
         return 100000.0
 
+PAGE_SIZE = 24
+CATALOG_SORTS = {
+    "highest_bid": ("-price", "-id"),
+    "lowest_bid": ("price", "-id"),
+    "ending_soon": ("end_time", "-id"),
+    "newest": ("-id",),
+}
+
+
 def active_auctions(request):
+    paged = "page" in request.GET
     cache_key = "active_auctions_list"
-    cached_data = read_cached(cache_key)
-    if cached_data is not None:
-        return JsonResponse(cached_data)
+    if paged:
+        status = request.GET.get("status", "live")
+        sort = request.GET.get("sort", "highest_bid")
+        query = request.GET.get("q", "").strip()
+        try:
+            page = int(request.GET["page"])
+        except ValueError:
+            page = 0
+        if (not 1 <= page <= 1000000 or status not in ("live", "ended")
+                or sort not in CATALOG_SORTS or len(query) > 200):
+            return JsonResponse({"error": "Invalid catalog parameters"}, status=400)
+        # Cache only the first few default pages. Search terms never become Redis keys.
+        cache_key = (PAGE_KEYS.get(page) if not query and
+                     status == "live" and sort == "highest_bid" else None)
+
+    if cache_key:
+        cached_data = read_cached(cache_key)
+        if cached_data is not None:
+            return JsonResponse(cached_data)
 
     now = timezone.now()
     ttl = 5
+    items = auction_summaries()
+    metadata = {}
+    if paged:
+        live = Q(is_active=True, end_time__gt=now)
+        match = live if status == "live" else ~live
+        if query:
+            match &= (Q(title__icontains=query) | Q(description__icontains=query)
+                      | Q(seller__username__icontains=query))
+        counts = AuctionItem.objects.aggregate(
+            live=Count("pk", filter=live), total=Count("pk"),
+            matched=Count("pk", filter=match), deadline=Min("end_time", filter=live),
+        )
+        if counts["deadline"]:
+            ttl = min(ttl, (counts["deadline"] - now).total_seconds())
+        metadata = {"live": counts["live"], "ended": counts["total"] - counts["live"],
+                    "matched": counts["matched"], "page": page, "page_size": PAGE_SIZE}
+        items = items.filter(match).annotate(price=Coalesce("top_amount", "start_price"))
+        offset = (page - 1) * PAGE_SIZE
+        if sort == "highest_bid" and page == 1:
+            items = items.order_by("-price", "-id")[:PAGE_SIZE + 1]
+        else:
+            featured = items.order_by("-price", "-id").first()
+            grid = items.exclude(pk=featured.pk).order_by(*CATALOG_SORTS[sort]) if featured else items.none()
+            items = [featured, *grid[offset:offset + PAGE_SIZE]] if featured else []
+    else:
+        items = items.order_by("-id")
+
     AuctionList = []
-    for item in auction_summaries().order_by("-id"):
+    for item in items:
         highest_bidder = item.top_user
         current_highest = float(item.top_amount if item.top_amount is not None else item.start_price)
         is_live = bool(item.is_active and item.end_time > now)
@@ -87,7 +142,11 @@ def active_auctions(request):
             'winner': winner,
         })
     response_data = {'AuctionList': AuctionList}
-    store_cached(cache_key, response_data, ttl)
+    if paged:
+        response_data["featured"] = AuctionList.pop(0) if AuctionList else None
+        response_data.update(metadata)
+    if cache_key:
+        store_cached(cache_key, response_data, ttl)
     return JsonResponse(response_data)
 
 
@@ -266,7 +325,7 @@ def create_auction(request):
             is_active=True
         )
 
-        cache.delete("active_auctions_list")
+        cache.delete_many(CATALOG_KEYS)
         image_url = None
         if item.image:
             try:

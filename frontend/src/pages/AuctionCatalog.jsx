@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect } from 'react';
 import { 
   Flame, ArrowRight, Gavel, Sparkles, RefreshCw, Plus, 
   Trophy, Search, X, Crown, ArrowUpDown, User 
@@ -7,30 +7,48 @@ import { api } from '../api/client';
 import { CountdownTimer } from '../components/CountdownTimer';
 
 export function AuctionCatalog({ onSelectAuction, onOpenCreateModal }) {
-  const [visibleCount, setVisibleCount] = useState(24);
-  const [auctions, setAuctions] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
+  const [page, setPage] = useState(1);
+  const [revision, setRevision] = useState(0);
+  const [result, setResult] = useState(null);
   const [filter, setFilter] = useState('live'); // 'live' | 'ended'
   const [searchQuery, setSearchQuery] = useState('');
   const [sortBy, setSortBy] = useState('highest_bid'); // 'highest_bid' | 'lowest_bid' | 'ending_soon' | 'newest'
 
-  const fetchAuctions = async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const data = await api.getActiveAuctions();
-      setAuctions(data.AuctionList || []);
-    } catch {
-      setError('Unable to load auctions. Please refresh to try again.');
-    } finally {
-      setLoading(false);
-    }
-  };
+  const query = searchQuery.trim();
+  const key = JSON.stringify([filter, sortBy, query, page, revision]);
+  const loading = result?.key !== key;
+  const error = !loading && result.error;
+  const data = loading ? null : result.data;
+  const topBidItem = data?.featured;
+  const gridAuctions = data?.AuctionList ?? [];
+  const matches = data?.matched ?? 0;
+  const pages = Math.max(1, Math.ceil((matches - 1) / (data?.page_size ?? 24)));
 
   useEffect(() => {
-    fetchAuctions();
-  }, []);
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
+      try {
+        const response = await api.getActiveAuctions(
+          { status: filter, sort: sortBy, q: query, page }, controller.signal
+        );
+        if (controller.signal.aborted) return;
+        if (!Array.isArray(response.AuctionList) || !response.page_size) {
+          throw new Error('Unexpected catalog response');
+        }
+        const last = Math.max(1, Math.ceil((response.matched - 1) / response.page_size));
+        if (page > last) setPage(last);
+        else setResult({ key, data: response });
+      } catch {
+        if (!controller.signal.aborted) {
+          setResult({ key, error: 'Unable to load auctions. Please refresh to try again.' });
+        }
+      }
+    }, query ? 250 : 0);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [key, filter, sortBy, query, page]);
 
   const checkIsLive = (item) => {
     if (!item) return false;
@@ -39,56 +57,6 @@ export function AuctionCatalog({ onSelectAuction, onOpenCreateModal }) {
   };
 
   const getItemBid = (item) => Number(item?.current_bid !== undefined ? item.current_bid : item?.start_price || 0);
-
-  // Filter auctions by status and search query
-  const filteredAuctions = useMemo(() => {
-    return auctions.filter((item) => {
-      const isLive = checkIsLive(item);
-      if (filter === 'live' && !isLive) return false;
-      if (filter === 'ended' && isLive) return false;
-
-      if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase();
-        const matchTitle = item.title?.toLowerCase().includes(q);
-        const matchDesc = item.description?.toLowerCase().includes(q);
-        const matchSeller = item.seller?.toLowerCase().includes(q);
-        if (!matchTitle && !matchDesc && !matchSeller) return false;
-      }
-
-      return true;
-    });
-  }, [auctions, filter, searchQuery]);
-
-  // Sort according to selected sort criteria
-  const sortedAuctions = useMemo(() => {
-    const list = [...filteredAuctions];
-    switch (sortBy) {
-      case 'highest_bid':
-        return list.sort((a, b) => getItemBid(b) - getItemBid(a));
-      case 'lowest_bid':
-        return list.sort((a, b) => getItemBid(a) - getItemBid(b));
-      case 'ending_soon':
-        return list.sort((a, b) => new Date(a.end_time).getTime() - new Date(b.end_time).getTime());
-      case 'newest':
-        return list.sort((a, b) => b.id - a.id);
-      default:
-        return list;
-    }
-  }, [filteredAuctions, sortBy]);
-
-  // The card with the highest bid is the top most card (the biggest spotlight hero card)
-  const topBidItem = useMemo(() => {
-    if (filteredAuctions.length === 0) return null;
-    return filteredAuctions.reduce((maxItem, curr) => {
-      return getItemBid(curr) > getItemBid(maxItem) ? curr : maxItem;
-    }, filteredAuctions[0]);
-  }, [filteredAuctions]);
-
-  // The grid below contains remaining cards, STRICTLY excluding the top highest bid card
-  const gridAuctions = useMemo(() => {
-    if (!topBidItem) return [];
-    return sortedAuctions.filter((item) => item.id !== topBidItem.id);
-  }, [sortedAuctions, topBidItem]);
 
   const isTopItemLive = topBidItem ? checkIsLive(topBidItem) : false;
 
@@ -368,12 +336,12 @@ export function AuctionCatalog({ onSelectAuction, onOpenCreateModal }) {
               border: '1px solid var(--border-dim)',
             }}>
               {[
-                { id: 'live', label: `Live (${auctions.filter(checkIsLive).length})` },
-                { id: 'ended', label: `Ended (${auctions.filter((a) => !checkIsLive(a)).length})` },
+                { id: 'live', label: `Live (${result?.data?.live ?? '?'})` },
+                { id: 'ended', label: `Ended (${result?.data?.ended ?? '?'})` },
               ].map((f) => (
                 <button
                   key={f.id}
-                  onClick={() => { setFilter(f.id); setVisibleCount(24); }}
+                  onClick={() => { setFilter(f.id); setPage(1); }}
                   style={{
                     background: filter === f.id ? 'var(--primary)' : 'transparent',
                     color: filter === f.id ? '#ffffff' : 'var(--text-dim)',
@@ -398,8 +366,8 @@ export function AuctionCatalog({ onSelectAuction, onOpenCreateModal }) {
               <Search size={15} color="var(--text-dim)" style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)' }} />
               <input
                 type="text"
-                value={searchQuery}
-                onChange={(e) => { setSearchQuery(e.target.value); setVisibleCount(24); }}
+                maxLength={200} value={searchQuery}
+                onChange={(e) => { setSearchQuery(e.target.value); setPage(1); }}
                 placeholder="Search items or seller..."
                 className="input-glass"
                 style={{
@@ -411,7 +379,7 @@ export function AuctionCatalog({ onSelectAuction, onOpenCreateModal }) {
               />
               {searchQuery && (
                 <button
-                  onClick={() => setSearchQuery('')}
+                  onClick={() => { setSearchQuery(''); setPage(1); }}
                   style={{ position: 'absolute', right: '10px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-dim)' }}
                 >
                   <X size={14} />
@@ -420,7 +388,7 @@ export function AuctionCatalog({ onSelectAuction, onOpenCreateModal }) {
             </div>
 
             <button
-              onClick={fetchAuctions}
+              onClick={() => setRevision(value => value + 1)}
               className="btn btn-secondary"
               style={{ padding: '8px 14px', fontSize: '0.85rem' }}
             >
@@ -449,7 +417,7 @@ export function AuctionCatalog({ onSelectAuction, onOpenCreateModal }) {
             </div>
             <select
               value={sortBy}
-              onChange={(e) => { setSortBy(e.target.value); setVisibleCount(24); }}
+              onChange={(e) => { setSortBy(e.target.value); setPage(1); }}
               className="input-glass"
               style={{
                 padding: '8px 14px',
@@ -469,7 +437,7 @@ export function AuctionCatalog({ onSelectAuction, onOpenCreateModal }) {
           </div>
 
           <div style={{ fontSize: '0.85rem', color: 'var(--text-dim)' }}>
-            Showing <strong style={{ color: 'var(--text-main)' }}>{filteredAuctions.length}</strong> {filter} {filteredAuctions.length === 1 ? 'auction' : 'auctions'}
+            Found <strong style={{ color: 'var(--text-main)' }}>{matches}</strong> {filter} {matches === 1 ? 'auction' : 'auctions'}
           </div>
         </div>
       </div>
@@ -490,7 +458,7 @@ export function AuctionCatalog({ onSelectAuction, onOpenCreateModal }) {
         }}>
           {error}
         </div>
-      ) : filteredAuctions.length === 0 ? (
+      ) : matches === 0 ? (
         <div className="glass-card" style={{ textAlign: 'center', padding: '80px 20px', color: 'var(--text-muted)' }}>
           <Gavel size={48} color="var(--text-dim)" style={{ marginBottom: '16px' }} />
           <h3 style={{ fontSize: '1.3rem', marginBottom: '8px' }}>No Auctions Matching Filter</h3>
@@ -520,7 +488,7 @@ export function AuctionCatalog({ onSelectAuction, onOpenCreateModal }) {
           gridTemplateColumns: 'repeat(auto-fill, minmax(320px, 1fr))',
           gap: '24px',
         }}>
-          {gridAuctions.slice(0, visibleCount).map((item) => {
+          {gridAuctions.map((item) => {
             const isLive = checkIsLive(item);
 
             return (
@@ -720,11 +688,12 @@ export function AuctionCatalog({ onSelectAuction, onOpenCreateModal }) {
           })}
         </div>
       )}
-      {!loading && !error && gridAuctions.length > visibleCount && (
-        <button className="btn btn-primary" style={{ display: 'flex', margin: '28px auto 0' }}
-          onClick={() => setVisibleCount(count => count + 24)}>
-          Show more auctions
-        </button>
+      {pages > 1 && (
+        <nav aria-label="Catalog pages" style={{ display: 'flex', gap: 16, alignItems: 'center', justifyContent: 'center', marginTop: 28 }}>
+          <button className="btn btn-primary" disabled={page === 1} onClick={() => setPage(page - 1)}>Previous</button>
+          <span>Page {page} of {pages}</span>
+          <button className="btn btn-primary" disabled={page === pages} onClick={() => setPage(page + 1)}>Next</button>
+        </nav>
       )}
     </div>
   );

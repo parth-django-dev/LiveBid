@@ -8,6 +8,7 @@ from django.core.cache import cache
 from django.db import transaction
 from django.db.models.functions import Now
 
+from .catalog_cache import CATALOG_KEYS
 from .models import AuctionItem, Bid
 
 
@@ -54,7 +55,7 @@ def close_if_due(item_id):
         "winning_bid": float(top.amount if top else item.start_price),
     }
     transaction.on_commit(
-        lambda: cache.delete_many([f"auction_details_{item.pk}", "active_auctions_list"]),
+        lambda: cache.delete_many([f"auction_details_{item.pk}", *CATALOG_KEYS]),
         robust=True,
     )
     transaction.on_commit(lambda: broadcast(event), robust=True)

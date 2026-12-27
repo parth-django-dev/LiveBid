@@ -94,6 +94,11 @@ DATABASES = {
     )
 }
 
+# Neon transaction pooling can switch database sessions between transactions.
+db_host = DATABASES["default"].get("HOST", "")
+if db_host.endswith(".neon.tech") and "-pooler." in db_host:
+    DATABASES["default"]["DISABLE_SERVER_SIDE_CURSORS"] = True
+
 REDIS_URL = os.getenv("REDIS_URL")
 if REDIS_URL:
     CHANNEL_LAYERS = {

@@ -10,11 +10,12 @@ import redis.asyncio as aioredis
 import redis.connection
 from channels.generic.websocket import AsyncWebsocketConsumer
 from channels.db import database_sync_to_async
+from .catalog_cache import CATALOG_KEYS
 from .models import AuctionItem, Bid
 from .queries import auction_summaries
 
 # Shared connection pool for high concurrency
-REDIS_URL = os.getenv("REDIS_URL", "redis://127.0.0.1:6379/0")
+REDIS_URL = os.getenv("REDIS_URL") or "redis://127.0.0.1:6379/0"
 REDIS_POOL = aioredis.ConnectionPool.from_url(
     REDIS_URL,
     max_connections=200,  # Increased for higher concurrency
@@ -88,13 +89,23 @@ def _fetch_auction_info_from_db(item_id):
     except AuctionItem.DoesNotExist:
         return None
 
+# Concurrent room joins share a single metadata lookup per event loop.
+_pending_info = {}
+
+
 async def get_auction_info(item_id):
     item_key = str(item_id)
     now_ts = time.time()
     cached = AUCTION_METADATA_CACHE.get(item_key)
     if cached and (now_ts - cached.get('cached_at', 0) < 60.0):
         return cached['data']
-    info = await _fetch_auction_info_from_db(item_id)
+    key = (asyncio.get_running_loop(), item_key)
+    pending = _pending_info.get(key)
+    if pending is None:
+        pending = asyncio.create_task(_fetch_auction_info_from_db(item_id))
+        _pending_info[key] = pending
+        pending.add_done_callback(lambda _: _pending_info.pop(key, None))
+    info = await asyncio.shield(pending)
     if info:
         AUCTION_METADATA_CACHE[item_key] = {'data': info, 'cached_at': now_ts}
     return info
@@ -201,7 +212,7 @@ async def persist_bid_async(user, item_id, amount, channel_layer, group_name, is
         # Invalidate Redis REST cache for this item so room details update immediately
         try:
             from django.core.cache import cache
-            await cache.adelete_many([f"auction_details_{item_id}", "active_auctions_list"])
+            await cache.adelete_many([f"auction_details_{item_id}", *CATALOG_KEYS])
         except Exception as cache_err:
             print(f"Warning: Failed to invalidate REST cache: {cache_err}")
     except Exception as e:
@@ -316,13 +327,13 @@ class AuctionConsumer(AsyncWebsocketConsumer):
                 if item_info['is_active']:
                     try:
                         await redis_operation_with_retry(
-                            lambda: self.redis.set(self.redis_bid_key, str(item_info['current_bid'])),
+                            lambda: self.redis.set(self.redis_bid_key, str(item_info['current_bid']), nx=True),
                             max_retries=2,
                             backoff=0.05
                         )
                         if item_info.get('highest_bidder'):
                             await redis_operation_with_retry(
-                                lambda: self.redis.set(self.redis_bidder_key, item_info['highest_bidder']),
+                                lambda: self.redis.set(self.redis_bidder_key, item_info['highest_bidder'], nx=True),
                                 max_retries=2,
                                 backoff=0.05
                             )
@@ -528,7 +539,7 @@ class AuctionConsumer(AsyncWebsocketConsumer):
                         item_info.update(end_time=new_end_time, end_time_dt=deadline)
                         from django.core.cache import cache
                         try:
-                            await cache.adelete_many([f"auction_details_{self.item_id}", "active_auctions_list"])
+                            await cache.adelete_many([f"auction_details_{self.item_id}", *CATALOG_KEYS])
                         except Exception as exc:
                             print(f"Cache invalidation failed: {exc}")
                     elif end_time_dt:

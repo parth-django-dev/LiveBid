@@ -63,6 +63,70 @@ class AuctionTests(TestCase):
             self.assertEqual(len(rows), 10)
             self.assertEqual(self.client.get(self.url).json()["current_bid"], 1350)
 
+    def test_catalog_pages_and_search(self):
+        url = "/api/active-auctions/"
+        now = timezone.now()
+        AuctionItem.objects.bulk_create([
+            AuctionItem(title=f"Extra {i}", start_time=now, start_price=100+i,
+                        end_time=now + timedelta(minutes=i+1))
+            for i in range(20)
+        ])
+        with self.assertNumQueries(2):
+            first = self.client.get(url, {"page": 1}).json()
+        with self.assertNumQueries(0):
+            self.assertEqual(self.client.get(url, {"page": 1}).json(), first)
+        second = self.client.get(url, {"page": 2}).json()
+        with self.assertNumQueries(0):
+            self.assertEqual(self.client.get(url, {"page": 2}).json(), second)
+        self.assertEqual(first["featured"], second["featured"])
+        self.assertEqual(first["featured"]["current_bid"], 1350)
+        self.assertEqual(len(first["AuctionList"]), 24)
+        rows = first["AuctionList"] + second["AuctionList"]
+        self.assertEqual(len(rows), 29)
+        self.assertEqual(len({r["id"] for r in rows} | {first["featured"]["id"]}), 30)
+        for sort in ("lowest_bid", "ending_soon", "newest"):
+            result = self.client.get(url, {"page": 1, "sort": sort, "q": "extra"}).json()
+            self.assertEqual(result["matched"], 20)
+            self.assertEqual(result["featured"]["title"], "Extra 19")
+            self.assertEqual(result["AuctionList"][0]["title"],
+                             "Extra 18" if sort == "newest" else "Extra 0")
+        AuctionItem.objects.filter(pk=self.item.pk).update(is_active=False)
+        ended = self.client.get(url, {"page": 1, "status": "ended", "q": "seller"}).json()
+        self.assertEqual(ended["ended"], 1)
+        self.assertEqual(ended["featured"]["id"], self.item.pk)
+        self.assertEqual(ended["AuctionList"], [])
+        for params in ({"page": -1}, {"page": "bad"}, {"page": 1, "sort": "bad"}):
+            self.assertEqual(self.client.get(url, params).status_code, 400)
+
+    async def test_concurrent_room_joins(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+        from channels.testing import WebsocketCommunicator
+        from Backend.asgi import application
+        from . import consumers
+
+        async def lookup(item_id):
+            await asyncio.sleep(0.05)
+            return {"is_active": True, "is_live": True, "current_bid": 100}
+
+        clients = [WebsocketCommunicator(application, "/ws/auction/98765/") for _ in range(50)]
+        redis = AsyncMock()
+        redis.get.return_value = None
+        with patch.object(consumers, "redis_client", redis), \
+                patch.object(consumers, "AUCTION_METADATA_CACHE", {}), \
+                patch.object(consumers, "_fetch_auction_info_from_db", side_effect=lookup) as fetch:
+            try:
+                connected = await asyncio.gather(*(c.connect() for c in clients))
+                self.assertTrue(all(ok for ok, _ in connected))
+                await asyncio.gather(*(c.send_json_to({"type": "ping"}) for c in clients))
+                replies = await asyncio.gather(*(c.receive_json_from() for c in clients))
+                self.assertTrue(all(reply["type"] == "pong" for reply in replies))
+                fetch.assert_awaited_once()
+                self.assertTrue(redis.set.await_count)
+                self.assertTrue(all(call.kwargs["nx"] for call in redis.set.await_args_list))
+            finally:
+                await asyncio.gather(*(c.disconnect() for c in clients))
+
     def test_list_query_budget(self):
         with self.assertNumQueries(1):
             rows = self.client.get("/api/active-auctions/").json()["AuctionList"]

@@ -11,12 +11,15 @@ export const options = {
 };
 
 export default function () {
-  const list = http.get(__ENV.BASE + '/api/active-auctions/');
-  if (!check(list, { '50 lots': r => r.status === 200 && r.json('AuctionList').length === 50 })) {
+  const page = __ITER % 5 === 4 ? 2 : 1;
+  const list = http.get(__ENV.BASE + '/api/active-auctions/?page=' + page);
+  if (!check(list, { '24 cards and spotlight from 50 lots': r => r.status === 200 &&
+      r.json('matched') === 50 && r.json('page') === page &&
+      r.json('featured.highest_bidder') === 'buyer' && r.json('AuctionList').length === 24 })) {
     sleep(1);
     return;
   }
-  const id = list.json('AuctionList')[(__VU + __ITER) % 50].id;
+  const id = list.json('AuctionList')[(__VU + __ITER) % 24].id;
   const detail = http.get(__ENV.BASE + '/api/auction/' + id + '/', {tags: {name: 'detail'}});
   check(detail, {
     'correct lot and leader': r => r.status === 200 && r.json('id') === id &&
