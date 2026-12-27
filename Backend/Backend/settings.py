@@ -44,6 +44,10 @@ INSTALLED_APPS = [
     'channels',
 ]
 
+LIVEBID_PGLATER = env.bool("LIVEBID_PGLATER", default=False)
+if LIVEBID_PGLATER:
+    INSTALLED_APPS.append("pglater.django")
+
 MIDDLEWARE = [
     'corsheaders.middleware.CorsMiddleware',
     'django.middleware.security.SecurityMiddleware',

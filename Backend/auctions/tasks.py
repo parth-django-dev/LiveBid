@@ -5,6 +5,12 @@ from django.utils import timezone
 
 @shared_task
 def finalize_auction(item_id):
+    from django.conf import settings
+
+    if settings.LIVEBID_PGLATER:
+        from .finalization import close_if_due
+        return close_if_due(item_id)
+
     try:
         with transaction.atomic():
             item = AuctionItem.objects.select_for_update().get(id=item_id)

@@ -3,6 +3,8 @@ import json
 import time
 import asyncio
 from datetime import timedelta
+from django.conf import settings
+from django.db import transaction
 from django.utils import timezone
 import redis.asyncio as aioredis
 import redis.connection
@@ -100,6 +102,10 @@ async def get_auction_info(item_id):
 @database_sync_to_async
 def finalize_expired_auction(item_id):
     try:
+        if settings.LIVEBID_PGLATER:
+            from .finalization import close_if_due
+            close_if_due(item_id)
+            return None
         item = AuctionItem.objects.get(pk=item_id)
         if item.is_active:
             highest_bid_obj = Bid.objects.filter(item=item).order_by('-amount').first()
@@ -132,12 +138,23 @@ def check_and_extend_auction(item_id):
     return None
 
 @database_sync_to_async
+def persist_scheduled_bid(user, item_id, amount):
+    # Serialize the accepted bid and its soft close with the deadline worker.
+    with transaction.atomic():
+        item = AuctionItem.objects.select_for_update().get(pk=item_id)
+        Bid.objects.create(user=user, item=item, amount=amount)
+        now = timezone.now()
+        if item.end_time < now + timedelta(seconds=60):
+            item.end_time = now + timedelta(seconds=60)
+            item.save(update_fields=["end_time"])
+    return item.end_time
+
+
+@database_sync_to_async
 def record_bid(user, item_id, amount):
     try:
         item = AuctionItem.objects.get(pk=item_id)
         new_bid = Bid.objects.create(user=user, item=item, amount=amount)
-        item.current_bid = amount
-        item.save(update_fields=['current_bid'])
         return new_bid, None
     except Exception as e:
         err_msg = str(e)
@@ -184,13 +201,27 @@ async def persist_bid_async(user, item_id, amount, channel_layer, group_name, is
         # Invalidate Redis REST cache for this item so room details update immediately
         try:
             from django.core.cache import cache
-            cache.delete(f"auction_details_{item_id}")
+            await cache.adelete_many([f"auction_details_{item_id}", "active_auctions_list"])
         except Exception as cache_err:
             print(f"Warning: Failed to invalidate REST cache: {cache_err}")
     except Exception as e:
         print(f"Background DB persist error for item {item_id}: {e}")
 
 class AuctionConsumer(AsyncWebsocketConsumer):
+    # A rejected write must not undo a newer bidder's successful Redis CAS.
+    RESTORE_LEADER = """
+    if redis.call('GET', KEYS[1]) ~= ARGV[1] or redis.call('GET', KEYS[2]) ~= ARGV[2] then
+        return 0
+    end
+    redis.call('SET', KEYS[1], ARGV[3])
+    if ARGV[4] == '' then
+        redis.call('DEL', KEYS[2])
+    else
+        redis.call('SET', KEYS[2], ARGV[4])
+    end
+    return 1
+    """
+
     # Single-call Lua: validates min increment, checks self-bid, performs CAS,
     # and returns [status, current_price, min_step] — eliminates all extra GETs.
     # Status codes: 1 = won, 0 = too low, -1 = already highest, -2 = min increment violation
@@ -404,6 +435,24 @@ class AuctionConsumer(AsyncWebsocketConsumer):
                 # Check if auction has expired
                 now = timezone.now()
                 if not item_info.get('is_live') or item_info.get('end_time_dt') <= now:
+                    if settings.LIVEBID_PGLATER:
+                        fresh = await _fetch_auction_info_from_db(self.item_id)
+                        if fresh and fresh["is_live"]:
+                            self._cached_item_info = fresh
+                            self._cached_item_info_ts = time.time()
+                            AUCTION_METADATA_CACHE[str(self.item_id)] = {
+                                "data": fresh, "cached_at": time.time()
+                            }
+                            await self.send(text_data=json.dumps({
+                                "type": "error", "message": "Deadline extended. Please retry your bid.",
+                                "end_time": fresh["end_time"],
+                            }))
+                            return
+                        await finalize_expired_auction(self.item_id)
+                        await self.send(text_data=json.dumps({
+                            "type": "error", "message": "This auction has already ended."
+                        }))
+                        return
                     fin = await finalize_expired_auction(self.item_id)
                     await self.channel_layer.group_send(
                         self.group_name,
@@ -462,7 +511,27 @@ class AuctionConsumer(AsyncWebsocketConsumer):
                     is_extended = False
                     new_end_time = item_info.get('end_time')
 
-                    if end_time_dt:
+                    if settings.LIVEBID_PGLATER:
+                        try:
+                            deadline = await persist_scheduled_bid(user, self.item_id, amount)
+                        except Exception:
+                            fresh = await _fetch_auction_info_from_db(self.item_id)
+                            if fresh:
+                                await self.redis.eval(
+                                    self.RESTORE_LEADER, 2, self.redis_bid_key,
+                                    self.redis_bidder_key, str(amount), user.username,
+                                    str(fresh["current_bid"]), fresh["highest_bidder"] or "",
+                                )
+                            raise
+                        is_extended = deadline > end_time_dt
+                        new_end_time = deadline.isoformat()
+                        item_info.update(end_time=new_end_time, end_time_dt=deadline)
+                        from django.core.cache import cache
+                        try:
+                            await cache.adelete_many([f"auction_details_{self.item_id}", "active_auctions_list"])
+                        except Exception as exc:
+                            print(f"Cache invalidation failed: {exc}")
+                    elif end_time_dt:
                         remaining = (end_time_dt - now).total_seconds()
                         if 0 < remaining < 60:
                             is_extended = True
@@ -476,7 +545,8 @@ class AuctionConsumer(AsyncWebsocketConsumer):
                                 AUCTION_METADATA_CACHE[item_key]['data']['end_time_dt'] = extended_dt
 
                     # Offload PostgreSQL persistence to background task so WebSocket clients are never blocked by WAN database latency
-                    asyncio.create_task(persist_bid_async(user, self.item_id, amount, self.channel_layer, self.group_name, is_extended))
+                    if not settings.LIVEBID_PGLATER:
+                        asyncio.create_task(persist_bid_async(user, self.item_id, amount, self.channel_layer, self.group_name, is_extended))
 
                     bid_payload = {
                         'type': 'bid_update',

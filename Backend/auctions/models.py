@@ -1,4 +1,5 @@
-from django.db import models
+from django.conf import settings
+from django.db import models, router, transaction
 from django.contrib.auth.models import User
 
 # Create your models here.
@@ -19,6 +20,17 @@ class AuctionItem(models.Model):
         return self.title
 
     def save(self, *args, **kwargs):
+        if settings.LIVEBID_PGLATER:
+            from .finalization import schedule_close
+
+            using = kwargs.get("using") or router.db_for_write(type(self), instance=self)
+            fields = kwargs.get("update_fields")
+            with transaction.atomic(using=using):
+                super().save(*args, **kwargs)
+                if self.is_active and (fields is None or "end_time" in fields or "is_active" in fields):
+                    schedule_close(self, using)
+            return
+
         is_new = self.pk is None
         super().save(*args, **kwargs)
         if is_new:

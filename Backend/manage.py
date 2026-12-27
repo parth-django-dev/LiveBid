@@ -6,7 +6,10 @@ import sys
 
 def main():
     """Run administrative tasks."""
-    os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'Backend.settings')
+    if sys.argv[1:2] == ['test']:
+        os.environ['DJANGO_SETTINGS_MODULE'] = 'Backend.test_settings'
+    else:
+        os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'Backend.settings')
     try:
         from django.core.management import execute_from_command_line
     except ImportError as exc:
