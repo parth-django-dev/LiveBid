@@ -7,6 +7,7 @@ import { api } from '../api/client';
 import { CountdownTimer } from '../components/CountdownTimer';
 
 export function AuctionCatalog({ onSelectAuction, onOpenCreateModal }) {
+  const [visibleCount, setVisibleCount] = useState(24);
   const [auctions, setAuctions] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -20,8 +21,8 @@ export function AuctionCatalog({ onSelectAuction, onOpenCreateModal }) {
     try {
       const data = await api.getActiveAuctions();
       setAuctions(data.AuctionList || []);
-    } catch (err) {
-      setError('Unable to load active auctions. Ensure Daphne server is running.');
+    } catch {
+      setError('Unable to load auctions. Please refresh to try again.');
     } finally {
       setLoading(false);
     }
@@ -78,7 +79,7 @@ export function AuctionCatalog({ onSelectAuction, onOpenCreateModal }) {
   // The card with the highest bid is the top most card (the biggest spotlight hero card)
   const topBidItem = useMemo(() => {
     if (filteredAuctions.length === 0) return null;
-    return [...filteredAuctions].reduce((maxItem, curr) => {
+    return filteredAuctions.reduce((maxItem, curr) => {
       return getItemBid(curr) > getItemBid(maxItem) ? curr : maxItem;
     }, filteredAuctions[0]);
   }, [filteredAuctions]);
@@ -372,7 +373,7 @@ export function AuctionCatalog({ onSelectAuction, onOpenCreateModal }) {
               ].map((f) => (
                 <button
                   key={f.id}
-                  onClick={() => setFilter(f.id)}
+                  onClick={() => { setFilter(f.id); setVisibleCount(24); }}
                   style={{
                     background: filter === f.id ? 'var(--primary)' : 'transparent',
                     color: filter === f.id ? '#ffffff' : 'var(--text-dim)',
@@ -398,7 +399,7 @@ export function AuctionCatalog({ onSelectAuction, onOpenCreateModal }) {
               <input
                 type="text"
                 value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
+                onChange={(e) => { setSearchQuery(e.target.value); setVisibleCount(24); }}
                 placeholder="Search items or seller..."
                 className="input-glass"
                 style={{
@@ -448,7 +449,7 @@ export function AuctionCatalog({ onSelectAuction, onOpenCreateModal }) {
             </div>
             <select
               value={sortBy}
-              onChange={(e) => setSortBy(e.target.value)}
+              onChange={(e) => { setSortBy(e.target.value); setVisibleCount(24); }}
               className="input-glass"
               style={{
                 padding: '8px 14px',
@@ -519,7 +520,7 @@ export function AuctionCatalog({ onSelectAuction, onOpenCreateModal }) {
           gridTemplateColumns: 'repeat(auto-fill, minmax(320px, 1fr))',
           gap: '24px',
         }}>
-          {gridAuctions.map((item) => {
+          {gridAuctions.slice(0, visibleCount).map((item) => {
             const isLive = checkIsLive(item);
 
             return (
@@ -591,7 +592,7 @@ export function AuctionCatalog({ onSelectAuction, onOpenCreateModal }) {
                   {item.image ? (
                     <>
                       {/* Ambient blurred backdrop so letterboxing matches item colors */}
-                      <img
+                      <img loading="lazy" decoding="async"
                         src={item.image}
                         alt=""
                         aria-hidden="true"
@@ -609,7 +610,7 @@ export function AuctionCatalog({ onSelectAuction, onOpenCreateModal }) {
                         }}
                       />
                       {/* Fully visible item that fits completely without cropping */}
-                      <img
+                      <img loading="lazy" decoding="async"
                         src={item.image}
                         alt={item.title}
                         onError={(e) => { e.currentTarget.style.display = 'none'; }}
@@ -718,6 +719,12 @@ export function AuctionCatalog({ onSelectAuction, onOpenCreateModal }) {
             );
           })}
         </div>
+      )}
+      {!loading && !error && gridAuctions.length > visibleCount && (
+        <button className="btn btn-primary" style={{ display: 'flex', margin: '28px auto 0' }}
+          onClick={() => setVisibleCount(count => count + 24)}>
+          Show more auctions
+        </button>
       )}
     </div>
   );

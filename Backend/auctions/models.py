@@ -50,6 +50,13 @@ class Bid(models.Model):
     amount = models.DecimalField(max_digits=10, decimal_places=2)
     bid_time = models.DateTimeField(auto_now_add=True)
 
+    class Meta:
+        indexes = [
+            models.Index(fields=["item", "-amount", "id"], name="bid_item_leader"),
+            models.Index(fields=["item", "-bid_time", "-id"], name="bid_item_recent"),
+            models.Index(fields=["user", "item", "-amount"], name="bid_user_best"),
+        ]
+
     def clean(self):
         super().clean()
         if hasattr(self, 'item') and self.item:

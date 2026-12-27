@@ -1,15 +1,19 @@
 from datetime import timedelta
 from pathlib import Path
 import subprocess
+from unittest.mock import patch
+
+from redis.exceptions import RedisError
 
 from django.contrib.auth.models import User
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
-from django.test import LiveServerTestCase, TestCase, tag
+from django.test import RequestFactory, LiveServerTestCase, TestCase, tag
 from django.utils import timezone
 
 from .models import AuctionItem, Bid
 from .tasks import finalize_auction
+from . import views
 
 
 def seed(count):
@@ -35,6 +39,29 @@ class AuctionTests(TestCase):
         self.item, self.buyer = seed(10)
         self.url = f"/api/auction/{self.item.pk}/"
         self.addCleanup(cache.clear)
+
+    def test_dashboard_query_budget(self):
+        import json
+        request = RequestFactory().get("/")
+        request.user = self.buyer
+        with self.assertNumQueries(1):
+            rows = json.loads(views.my_bids(request).content)["bids"]
+        self.assertEqual(len(rows), 10)
+        self.assertEqual(rows[0]["my_highest_bid"], 1350)
+        self.assertTrue(rows[0]["is_leading"])
+        request.user = self.item.seller
+        with self.assertNumQueries(1):
+            listings = json.loads(views.my_listings(request).content)["listings"]
+        self.assertEqual(len(listings), 10)
+        self.assertEqual(listings[0]["highest_bidder"], "buyer")
+
+    def test_uncached_reads_when_redis_unavailable(self):
+        with patch.object(views, "cache") as unavailable, self.assertLogs(views.logger):
+            unavailable.get.side_effect = RedisError()
+            unavailable.set.side_effect = RedisError()
+            rows = self.client.get("/api/active-auctions/").json()["AuctionList"]
+            self.assertEqual(len(rows), 10)
+            self.assertEqual(self.client.get(self.url).json()["current_bid"], 1350)
 
     def test_list_query_budget(self):
         with self.assertNumQueries(1):

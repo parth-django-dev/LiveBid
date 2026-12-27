@@ -1,4 +1,5 @@
 import json
+import logging
 from datetime import timedelta
 from django.shortcuts import render, get_object_or_404
 from django.http import JsonResponse
@@ -10,9 +11,32 @@ from django.middleware.csrf import get_token
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from django.views.decorators.csrf import csrf_exempt
-from django.db.models import Prefetch, OuterRef, Subquery
+from django.db.models import OuterRef, Subquery
 from .models import AuctionItem, Bid
+from .queries import auction_summaries
 from django.core.cache import cache
+from redis.exceptions import RedisError
+
+logger = logging.getLogger(__name__)
+
+
+def read_cached(key):
+    try:
+        return cache.get(key)
+    except RedisError as exc:
+        logger.warning("Auction cache read failed (%s)", type(exc).__name__)
+        return None
+
+
+def store_cached(key, data, ttl):
+    if ttl < 1:
+        return
+    try:
+        cache.set(key, data, timeout=int(ttl))
+    except RedisError as exc:
+        logger.warning("Auction cache write failed (%s)", type(exc).__name__)
+
+
 
 def get_minimum_step(current_price):    
     price = float(current_price)
@@ -30,27 +54,9 @@ def get_minimum_step(current_price):
         # 1 Crore / 10M+: minimum step is 100,000 (1 Lakh)
         return 100000.0
 
-def auto_finalize_expired_item(item, now):
-    """Marks item as ended in memory for the response without blocking reads on WAN DB writes."""
-    if item.is_active and item.end_time <= now:
-        bids = list(item.bids.all())
-        if bids:
-            highest_bid = bids[0]
-            item.winner = highest_bid.user
-            item.current_bid = highest_bid.amount
-        item.is_active = False
-
-def auction_summaries():
-    leader = Bid.objects.filter(item_id=OuterRef("pk")).order_by("-amount", "id")
-    return AuctionItem.objects.select_related("seller", "winner").annotate(
-        top_amount=Subquery(leader.values("amount")[:1]),
-        top_user=Subquery(leader.values("user__username")[:1]),
-    )
-
-
 def active_auctions(request):
     cache_key = "active_auctions_list"
-    cached_data = cache.get(cache_key)
+    cached_data = read_cached(cache_key)
     if cached_data is not None:
         return JsonResponse(cached_data)
 
@@ -81,18 +87,18 @@ def active_auctions(request):
             'winner': winner,
         })
     response_data = {'AuctionList': AuctionList}
-    cache.set(cache_key, response_data, timeout=int(ttl))
+    store_cached(cache_key, response_data, ttl)
     return JsonResponse(response_data)
 
 
 def auction_details(request, id):
     cache_key = f"auction_details_{id}"
-    cached_data = cache.get(cache_key)
+    cached_data = read_cached(cache_key)
     if cached_data is not None:
         return JsonResponse(cached_data)
 
     item = get_object_or_404(auction_summaries(), pk=id)
-    item_bids = item.bids.select_related("user").order_by("-bid_time", "-id")[:20]
+    item_bids = item.bids.select_related("user").only("id", "amount", "bid_time", "user__username").order_by("-bid_time", "-id")[:20]
     now = timezone.now()
     bids_List = []
     for bid in item_bids:
@@ -130,7 +136,7 @@ def auction_details(request, id):
     }
 
     ttl = min(3, (item.end_time - now).total_seconds()) if is_live else 3
-    cache.set(cache_key, detail_data, timeout=int(ttl))
+    store_cached(cache_key, detail_data, ttl)
     return JsonResponse(detail_data)
 
 def my_bids(request):
@@ -138,27 +144,20 @@ def my_bids(request):
         return JsonResponse({'error': 'Authentication required'}, status=401)
 
     now = timezone.now()
-    # Find all items where the user has placed bids, optimized with prefetch
-    bid_items = AuctionItem.objects.filter(bids__user=request.user).distinct().select_related(
-        'seller', 'winner'
-    ).prefetch_related(
-        Prefetch('bids', queryset=Bid.objects.select_related('user').order_by('-amount'))
-    ).order_by('-id')
+    own_bids = Bid.objects.filter(user=request.user)
+    best = own_bids.filter(item_id=OuterRef("pk")).order_by("-amount")
+    bid_items = auction_summaries().filter(
+        pk__in=own_bids.values("item_id")
+    ).annotate(my_best=Subquery(best.values("amount")[:1])).order_by("-id")
 
     items_data = []
     for item in bid_items:
-        auto_finalize_expired_item(item, now)
-        bids = list(item.bids.all())
-        user_bids = [b for b in bids if b.user_id == request.user.id]
-        my_bid_val = float(user_bids[0].amount) if user_bids else 0.0
-
-        highest_bid_obj = bids[0] if bids else None
-        highest_bidder = highest_bid_obj.user.username if highest_bid_obj else None
-        current_highest = float(highest_bid_obj.amount) if highest_bid_obj else float(item.start_price)
-
+        my_bid_val = float(item.my_best)
+        highest_bidder = item.top_user
+        current_highest = float(item.top_amount)
         is_live = bool(item.is_active and item.end_time > now)
         is_leading = (highest_bidder == request.user.username)
-        is_winner = bool((not is_live) and (item.winner == request.user or highest_bidder == request.user.username))
+        is_winner = bool((not is_live) and (item.winner_id == request.user.pk or highest_bidder == request.user.username))
 
         items_data.append({
             'id': item.id,
@@ -183,19 +182,12 @@ def my_listings(request):
         return JsonResponse({'error': 'Authentication required'}, status=401)
 
     now = timezone.now()
-    items = AuctionItem.objects.filter(seller=request.user).select_related(
-        'seller', 'winner'
-    ).prefetch_related(
-        Prefetch('bids', queryset=Bid.objects.select_related('user').order_by('-amount'))
-    ).order_by('-id')
+    items = auction_summaries().filter(seller=request.user).order_by("-id")
 
     items_data = []
     for item in items:
-        auto_finalize_expired_item(item, now)
-        bids = list(item.bids.all())
-        highest_bid_obj = bids[0] if bids else None
-        highest_bidder = highest_bid_obj.user.username if highest_bid_obj else None
-        current_highest = float(highest_bid_obj.amount) if highest_bid_obj else float(item.start_price)
+        highest_bidder = item.top_user
+        current_highest = float(item.top_amount if item.top_amount is not None else item.start_price)
         is_live = bool(item.is_active and item.end_time > now)
 
         items_data.append({

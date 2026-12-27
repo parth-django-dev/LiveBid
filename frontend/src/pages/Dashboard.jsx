@@ -298,7 +298,7 @@ export function Dashboard({ onSelectAuction, onOpenCreateModal }) {
                   {item.image ? (
                     <>
                       {/* Ambient blurred backdrop so letterboxing matches item colors */}
-                      <img
+                      <img loading="lazy" decoding="async"
                         src={item.image}
                         alt=""
                         aria-hidden="true"
@@ -316,7 +316,7 @@ export function Dashboard({ onSelectAuction, onOpenCreateModal }) {
                         }}
                       />
                       {/* Fully visible item that fits completely without cropping */}
-                      <img
+                      <img loading="lazy" decoding="async"
                         src={item.image}
                         alt={item.title}
                         onError={(e) => { e.currentTarget.style.display = 'none'; }}

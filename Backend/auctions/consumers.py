@@ -11,6 +11,7 @@ import redis.connection
 from channels.generic.websocket import AsyncWebsocketConsumer
 from channels.db import database_sync_to_async
 from .models import AuctionItem, Bid
+from .queries import auction_summaries
 
 # Shared connection pool for high concurrency
 REDIS_URL = os.getenv("REDIS_URL", "redis://127.0.0.1:6379/0")
@@ -68,12 +69,11 @@ def get_minimum_step(current_price):
 @database_sync_to_async
 def _fetch_auction_info_from_db(item_id):
     try:
-        item = AuctionItem.objects.select_related('seller', 'winner').get(pk=item_id)
+        item = auction_summaries().defer("description", "image").get(pk=item_id)
         now = timezone.now()
         is_live = bool(item.is_active and item.end_time > now)
         current = float(item.current_bid) if item.current_bid is not None else float(item.start_price)
-        highest_bid_obj = Bid.objects.filter(item=item).order_by('-amount').first()
-        highest_bidder = highest_bid_obj.user.username if highest_bid_obj else None
+        highest_bidder = item.top_user
         return {
             'is_active': item.is_active,
             'is_live': is_live,

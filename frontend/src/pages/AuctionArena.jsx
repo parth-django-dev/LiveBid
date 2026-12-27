@@ -95,7 +95,7 @@ export function AuctionArena({ itemId: propItemId, onBack: propOnBack }) {
         amount: newAmount,
         bid_time: new Date().toISOString(),
       },
-      ...prev,
+      ...prev.slice(0, 99),
     ]);
 
     // Clear previous errors
@@ -508,7 +508,7 @@ export function AuctionArena({ itemId: propItemId, onBack: propOnBack }) {
                 <TrendingUp size={18} color="#6366f1" /> Live Bid Stream
               </h3>
               <span style={{ fontSize: '0.8rem', color: 'var(--text-dim)', fontWeight: '600' }}>
-                {bids.length} {bids.length === 1 ? 'Bid' : 'Bids'} Placed
+                {bids.length} {bids.length === 1 ? 'Bid' : 'Bids'} Shown
               </span>
             </div>
 
