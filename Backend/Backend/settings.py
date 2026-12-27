@@ -11,7 +11,8 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # Read the active .env or staging .env file
 env_file = os.getenv("ENV_FILE", ".env")
 env_path = os.path.join(BASE_DIR.parent, env_file)
-load_dotenv(env_path, override=True)
+# Deployment variables take precedence over local file defaults.
+load_dotenv(env_path, override=False)
 
 env = environ.Env(
     DEBUG=(bool, False)

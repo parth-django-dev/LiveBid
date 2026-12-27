@@ -4,8 +4,8 @@ from celery import Celery
 
 os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'Backend.settings')
 
-# Sanitize any rediss:// in environment variables before Celery loads them
-for env_key in ['CELERY_BROKER_URL', 'CELERY_RESULT_BACKEND', 'REDIS_URL']:
+# Keep Celery's TLS options out of the shared Django/Channels Redis URL.
+for env_key in ['CELERY_BROKER_URL', 'CELERY_RESULT_BACKEND']:
     val = os.getenv(env_key)
     if val and 'rediss://' in val and 'ssl_cert_reqs' not in val:
         sep = '&' if '?' in val else '?'
